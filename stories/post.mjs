@@ -20,10 +20,20 @@ const bizDow = biz.getUTCDay(); // 0=日曜
 const target = (hhmm) => { const [h, m] = hhmm.split(":").map(Number); return new Date(Date.parse(bizDate + "T00:00:00Z") + (h * 60 + m) * 60e3); };
 const fmt = (d) => d.toISOString().slice(0, 16).replace("T", " ");
 
+// 枠ごとの「何分遅れまで出すか」（GitHubの定時実行は1〜2時間遅れることがある）
+const limit = (k) => cfg.枠[k].遅れの上限分 ?? cfg.遅れの上限分;
+const LOG0 = "stories/log.csv";
+const log0 = fs.existsSync(LOG0) ? fs.readFileSync(LOG0, "utf8") : "";
+const done = (k) => log0.split("\n").some((l) => l.startsWith(`${bizDate},${k},`) && (l.includes(",OK,") || l.includes(",見送り,")));
 let slot = want;
 if (slot === "auto") {
-  slot = Object.keys(cfg.枠).find((k) => { const diff = (now - target(cfg.枠[k].時刻)) / 60e3; return diff >= -45 && diff <= cfg.遅れの上限分; });
-  if (!slot) { console.log(`今（${fmt(now)}）はどの枠の時間でもありません。何もしません。`); process.exit(0); }
+  slot = Object.keys(cfg.枠).find((k) => { const diff = (now - target(cfg.枠[k].時刻)) / 60e3; return diff >= -45 && diff <= limit(k); });
+  if (!slot) {
+    // 時間切れで1本も出せなかった枠は「見送り」と記録して、あとで気づけるようにする
+    const missed = Object.keys(cfg.枠).find((k) => { const diff = (now - target(cfg.枠[k].時刻)) / 60e3; return diff > limit(k) && diff <= limit(k) + 240 && !done(k); });
+    if (!missed || bizDow === 0 || cfg.休み.includes(bizDate)) { console.log(`今（${fmt(now)}）はどの枠の時間でもありません。何もしません。`); process.exit(0); }
+    slot = missed;
+  }
 }
 const s = cfg.枠[slot];
 if (!s) { console.log(`枠「${slot}」はありません`); process.exit(1); }
@@ -40,7 +50,7 @@ if (!FORCE) {
   if ((cfg.手動 || []).some((m) => m.日付 === bizDate && m.枠 === slot)) stop(`${bizDate} のこの枠は手動（Business Suiteの予約など）で出すことになっています`);
   if (log.split("\n").some((l) => l.startsWith(`${bizDate},${slot},`) && l.includes(",OK,"))) stop("この枠は今日もう投稿済み");
   const late = (now - target(s.時刻)) / 60e3;
-  if (late > cfg.遅れの上限分) { record("見送り", `${Math.round(late)}分遅れ`); stop(`${Math.round(late)}分遅れている`); }
+  if (late > limit(slot)) { record("見送り", `${Math.round(late)}分遅れ`); stop(`${Math.round(late)}分遅れている`); }
 }
 if (!s.承認 && !DRY) stop("まだ承認されていない枠（schedule.json の承認が false）");
 if (!s.承認) console.log("  ※まだ承認されていない枠です（本番では出しません）。下見なのでチェックだけ続けます");
@@ -65,7 +75,9 @@ if (DRY) {
 
 // 予定より早く起きたときは、予定時刻まで待つ（最大45分）
 const early = target(s.時刻) - jstNow();
-if (early > 0 && !FORCE) { console.log(`  予定時刻まで ${Math.round(early / 1000)}秒待ちます`); await sleep(early); }
+// 毎日まったく同じ秒に出さないよう、0〜6分のゆらぎを足す
+const jitter = FORCE ? 0 : Math.floor(Math.random() * 6 * 60e3);
+if (early + jitter > 0 && !FORCE) { console.log(`  予定時刻まで ${Math.round(Math.max(0, early) / 1000)}秒＋ゆらぎ ${Math.round(jitter / 1000)}秒待ちます`); await sleep(Math.max(0, early) + jitter); }
 
 const call = async (method, p, params = {}) => {
   const body = new URLSearchParams({ ...params, access_token: process.env.IG_ACCESS_TOKEN });
